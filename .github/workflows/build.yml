@@ -1,0 +1,77 @@
+# Builds femu for Windows on every push and pull request, and publishes a
+# GitHub Release when a version tag is pushed.
+#
+# To cut a release:
+#   1. Bump `project(femu VERSION x.y.z)` in CMakeLists.txt and commit it.
+#   2. git tag vx.y.z && git push origin vx.y.z
+# The build fails if the tag and the CMake version disagree, so a release can
+# never ship an exe that reports the wrong version.
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive # SDL and imgui are git submodules
+
+      - name: Check tag matches CMake version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $match = Select-String -Path CMakeLists.txt -Pattern 'project\(femu VERSION ([0-9.]+)'
+          $version = $match.Matches[0].Groups[1].Value
+          if ("v$version" -ne $env:TAG) {
+            Write-Error "Tag $env:TAG does not match CMakeLists.txt version $version"
+            exit 1
+          }
+
+      # FEMU_STATIC defaults ON for Windows: one self-contained femu.exe with
+      # SDL3 and the MSVC runtime linked in.
+      - name: Configure
+        run: cmake -S . -B build -A x64
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item build/Release/femu.exe, README.md, LICENSE dist/
+          Compress-Archive -Path dist/* -DestinationPath femu-windows-x64.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: femu-windows-x64
+          path: femu-windows-x64.zip
+
+  release:
+    needs: windows
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the release and attach the zip
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: femu-windows-x64
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" femu-windows-x64.zip --title "femu $TAG" --generate-notes

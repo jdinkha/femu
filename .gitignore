@@ -43,6 +43,13 @@
 ehthumbs.db
 Thumbs.db
 
+# IDE / build output #
+######################
+# Visual Studio's per-machine cache, and the out/ folder its "Open Folder"
+# CMake support builds into by default.
+.vs/
+out/
+
 __pycache__/
 *.pyc
 build/

@@ -3,6 +3,7 @@
 #include <vector>
 #include <string>
 #include <memory>
+#include <filesystem>
 #include "mapper.h"
 
 struct StateWriter;
@@ -10,10 +11,14 @@ struct StateReader;
 
 class Cartridge {
 public:
-    explicit Cartridge(const std::string& path);
+    explicit Cartridge(const std::filesystem::path& path);
     ~Cartridge(); // auto-saves battery-backed RAM if present
 
     bool imageValid() const { return valid; }
+
+    // Human-readable reason the ROM couldn't be loaded, suitable for showing
+    // to the user. Empty when imageValid() is true.
+    const std::string& loadError() const { return load_error; }
 
     bool cpuRead(uint16_t addr, uint8_t& data);
     bool cpuWrite(uint16_t addr, uint8_t data);
@@ -51,6 +56,7 @@ public:
 
 private:
     bool valid = false;
+    std::string load_error;
     uint8_t mapperID = 0;
     uint8_t nPRGBanks = 0;
     uint8_t nCHRBanks = 0;
@@ -72,7 +78,7 @@ private:
     // header's battery flag is set.
     std::vector<uint8_t> prg_ram;
     bool battery_backed = false;
-    std::string sav_path;
+    std::filesystem::path sav_path;
 
     uint64_t rom_hash = 0;
 };

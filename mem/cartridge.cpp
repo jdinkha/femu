@@ -4,7 +4,7 @@
 #include <fstream>
 #include <filesystem>
 
-Cartridge::Cartridge(const std::string& path) {
+Cartridge::Cartridge(const std::filesystem::path& path) {
     struct Header {
         char     name[4];
         uint8_t  prg_chunks; // 16KB units
@@ -17,11 +17,25 @@ Cartridge::Cartridge(const std::string& path) {
         char     unused[5];
     } header{};
 
+    // Every early return below leaves `valid` false; load_error says why, in
+    // words meant for the user (the frontend shows it verbatim).
     std::ifstream ifs(path, std::ios::binary);
-    if (!ifs.is_open()) return;
+    if (!ifs.is_open()) {
+        load_error = "The file could not be opened.";
+        return;
+    }
 
     ifs.read((char*)&header, sizeof(Header));
-    if (std::string(header.name, 4) != "NES\x1A") return; // bad magic bytes
+    if (!ifs || std::string(header.name, 4) != "NES\x1A") {
+        load_error = "This is not an NES ROM (no iNES header found).";
+        return;
+    }
+    if (header.prg_chunks == 0) {
+        // Every real cartridge has program ROM; rejecting this up front also
+        // keeps cpuRead()'s `% prgMemory.size()` from dividing by zero.
+        load_error = "The ROM header is invalid (it declares no program data).";
+        return;
+    }
 
     if (header.mapper1 & 0x04) {
         // 512-byte trainer present, skip it
@@ -35,7 +49,11 @@ Cartridge::Cartridge(const std::string& path) {
     const bool nes2 = (header.mapper2 & 0x0C) == 0x08;
     const bool junk = !nes2 && (header.unused[1] | header.unused[2] | header.unused[3] | header.unused[4]) != 0;
     mapperID = (uint8_t)((junk ? 0 : (header.mapper2 >> 4) << 4) | (header.mapper1 >> 4));
-    if (nes2 && (header.prg_ram_size & 0x0F)) return; // NES 2.0 mapper number above 255
+    if (nes2 && (header.prg_ram_size & 0x0F)) {
+        // NES 2.0 can encode mapper numbers above 255; femu has none of those.
+        load_error = "This game uses an extended (NES 2.0) mapper, which femu doesn't support yet.";
+        return;
+    }
     hw_mirror = (header.mapper1 & 0x01) ? Mirror::VERTICAL : Mirror::HORIZONTAL;
     battery_backed = (header.mapper1 & 0x02) != 0;
 
@@ -48,8 +66,13 @@ Cartridge::Cartridge(const std::string& path) {
     if (nCHRBanks > 0)
         ifs.read((char*)chrMemory.data(), (std::streamsize)chrMemory.size());
 
-    if (!ifs.good() && !ifs.eof()) return; // read failure partway through
-    if (prgMemory.empty()) return;
+    // A read that runs out of data sets failbit, so this catches files that
+    // are shorter than their header claims (a truncated download, say),
+    // which would otherwise run with zero-filled PRG/CHR.
+    if (!ifs) {
+        load_error = "The ROM file is incomplete or damaged.";
+        return;
+    }
 
     RomInfo info;
     info.mapper = mapperID;
@@ -59,7 +82,12 @@ Cartridge::Cartridge(const std::string& path) {
     info.four_screen = (header.mapper1 & 0x08) != 0;
     info.battery = battery_backed;
     mapper = CreateMapper(info);
-    if (!mapper) return; // unsupported mapper - see mapper_factory.cpp
+    if (!mapper) {
+        // Unsupported board - mapper_factory.cpp lists what femu handles.
+        load_error = "This game uses mapper " + std::to_string(mapperID) +
+                     ", which femu doesn't support yet.";
+        return;
+    }
     if (info.four_screen) four_screen_vram.resize(0x1000, 0x00); // board supplies all 4 nametables
     if (nes2) {
         // Bytes 10/11: PRG-RAM and CHR-RAM as shift counts (64 << n bytes,
@@ -82,7 +110,7 @@ Cartridge::Cartridge(const std::string& path) {
     prg_ram.resize(mapper->PrgRamSize(), 0x00);
     mapper->AttachMemory(&prgMemory, &prg_ram);
     if (battery_backed) {
-        sav_path = std::filesystem::path(path).replace_extension(".sav").string();
+        sav_path = std::filesystem::path(path).replace_extension(".sav");
         std::ifstream sav(sav_path, std::ios::binary);
         if (sav.is_open()) {
             sav.read((char*)prg_ram.data(), (std::streamsize)prg_ram.size());

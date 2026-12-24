@@ -27,11 +27,11 @@ struct Header {
 
 } // namespace
 
-std::string savestate::DefaultPath(const std::string& rom_path) {
-    return fs::path(rom_path).replace_extension(".state").string();
+fs::path savestate::DefaultPath(const fs::path& rom_path) {
+    return fs::path(rom_path).replace_extension(".state");
 }
 
-savestate::Info savestate::Peek(const std::string& path) {
+savestate::Info savestate::Peek(const fs::path& path) {
     Info info;
     std::ifstream f(path, std::ios::binary);
     if (!f.is_open()) return info;
@@ -47,7 +47,7 @@ savestate::Info savestate::Peek(const std::string& path) {
     return info;
 }
 
-std::string savestate::Save(const Bus& bus, const std::string& path) {
+std::string savestate::Save(const Bus& bus, const fs::path& path) {
     if (!bus.HasCartridge()) return "no game loaded";
 
     StateWriter w;
@@ -63,7 +63,7 @@ std::string savestate::Save(const Bus& bus, const std::string& path) {
     // Write to a sibling temp file, then rename over the target so a crash
     // mid-write can never corrupt an existing good savestate.
     std::error_code ec;
-    fs::path tmp = fs::path(path);
+    fs::path tmp = path;
     tmp += ".tmp";
     {
         std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
@@ -85,7 +85,7 @@ std::string savestate::Save(const Bus& bus, const std::string& path) {
     return "";
 }
 
-std::string savestate::Load(Bus& bus, const std::string& path) {
+std::string savestate::Load(Bus& bus, const fs::path& path) {
     if (!bus.HasCartridge()) return "no game running";
 
     std::ifstream f(path, std::ios::binary);

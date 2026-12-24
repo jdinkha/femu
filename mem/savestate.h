@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <filesystem>
 #include <string>
 
 class Bus;
@@ -16,7 +17,7 @@ namespace savestate {
 
 // Path of the default ("quick") savestate for a ROM: same directory and stem,
 // ".state" extension.
-std::string DefaultPath(const std::string& rom_path);
+std::filesystem::path DefaultPath(const std::filesystem::path& rom_path);
 
 // Cheap metadata read from a .state file's header without deserializing it.
 struct Info {
@@ -24,15 +25,15 @@ struct Info {
     uint64_t rom_hash = 0;    // identifies the game this state belongs to
     int64_t  saved_unix = 0;  // wall-clock time the state was written
 };
-Info Peek(const std::string& path);
+Info Peek(const std::filesystem::path& path);
 
 // Serialize the entire machine state of `bus` to `path` (written atomically
 // via a temp file + rename). Returns "" on success or a short error message.
-std::string Save(const Bus& bus, const std::string& path);
+std::string Save(const Bus& bus, const std::filesystem::path& path);
 
 // Restore `bus` from the savestate at `path`. On any failure - missing file,
 // bad magic, unsupported version, wrong game, or a truncated payload - `bus`
 // is left exactly as it was and a short error message is returned.
-std::string Load(Bus& bus, const std::string& path);
+std::string Load(Bus& bus, const std::filesystem::path& path);
 
 }

@@ -1,4 +1,5 @@
-# femu
+# femu    <img width="308" height="154" alt="image" src="https://github.com/user-attachments/assets/632820f6-cc29-4fbf-afc4-76f148a6a2d8" />
+
 An NES emulator written from scratch in C++17, by Jacob Dinkha and Frank Zombre
 
 ## Download (Windows)

@@ -1,15 +1,18 @@
 #include <SDL3/SDL.h>
+#include <SDL3/SDL_main.h> // maps main() onto WinMain for the GUI-subsystem Windows build
 #include <imgui.h>
 #include <imgui_impl_sdl3.h>
 #include <imgui_impl_sdlrenderer3.h>
 
 #include <cstdio>
 #include <cstdlib>
+#include <cctype>
 #include <cfloat>
 #include <cmath>
 #include <ctime>
 #include <algorithm>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 #include <filesystem>
@@ -17,18 +20,20 @@
 #include "mem/bus.h"
 #include "mem/savestate.h"
 #include "ui/config.h"
+#include "ui/console.h"
 #include "ui/fps_test.h"
+#include "ui/paths.h"
+
+#ifndef FEMU_VERSION
+#define FEMU_VERSION "dev" // normally injected by CMake from project(VERSION)
+#endif
 
 namespace fs = std::filesystem;
 
 static constexpr int NES_WIDTH = 256;
 static constexpr int NES_HEIGHT = 240;
 
-// Set once in main() to an absolute path next to the femu executable - see
-// ExeDir(). Declared here (rather than threaded through as a parameter)
-// because the SDL file-dialog callbacks below are plain free functions that
-// need it too.
-static std::string CONFIG_PATH = "femu_config.txt";
+static constexpr const char* CONFIG_FILENAME = "femu_config.txt"; // lives in FindDataDir()
 
 static constexpr double OVERLAY_HINT_SECONDS = 5.0;
 static constexpr double STATUS_MESSAGE_SECONDS = 2.5; // transient "State saved" / error toast
@@ -184,14 +189,24 @@ static std::vector<Resolution> CommonResolutionsForDisplay(SDL_DisplayID display
     return out;
 }
 
+// Reports an error to the user. On Windows femu is a GUI-subsystem app with no
+// console, so stderr goes nowhere: show a native message box, and also log it
+// (visible in a debugger's output window, or the terminal on Linux/macOS).
+// Safe to call before SDL_Init and with a null parent window.
+static void ShowError(const std::string& title, const std::string& message,
+                      SDL_Window* parent = nullptr) {
+    SDL_LogError(SDL_LOG_CATEGORY_APPLICATION, "%s: %s", title.c_str(), message.c_str());
+    SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, title.c_str(), message.c_str(), parent);
+}
+
 // Reflects the currently loaded ROM in the window's title bar, e.g.
 // "femu - Super Mario Bros" while Super Mario Bros.nes is loaded, falling
 // back to plain "femu" when no game is loaded.
-static void UpdateWindowTitle(SDL_Window* window, const std::string& rom_path) {
+static void UpdateWindowTitle(SDL_Window* window, const fs::path& rom_path) {
     if (rom_path.empty()) {
         SDL_SetWindowTitle(window, "femu");
     } else {
-        std::string title = "femu - " + fs::path(rom_path).stem().string();
+        std::string title = "femu - " + Utf8FromPath(rom_path.stem());
         SDL_SetWindowTitle(window, title.c_str());
     }
 }
@@ -240,68 +255,56 @@ static SDL_AudioStream* OpenAudioStream(SDL_AudioDeviceID device) {
     return stream;
 }
 
-// Directory containing the femu executable itself, trailing separator
-// included (or "" if SDL can't determine it). femu_config.txt and imgui.ini
-// are both anchored here rather than left as bare relative filenames, so they
-// always land in the same place next to the binary regardless of what
-// directory the app was launched from (e.g. "./femu" from the project root
-// vs "./build/femu" from inside build/) - a bare relative path resolves
-// against the current working directory instead, which is what used to
-// scatter them wherever the shell happened to be.
-static std::string ExeDir() {
-    if (const char* base = SDL_GetBasePath()) return base;
-    return "";
+// Case-insensitive ".nes" check, so "Game.NES" is listed too.
+static bool HasNesExtension(const fs::path& p) {
+    std::string ext = Utf8FromPath(p.extension());
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return (char)std::tolower(c); });
+    return ext == ".nes";
 }
 
-static void RefreshRomList(std::vector<std::string>& rom_files, const std::string& dir) {
+// Fills rom_files with the .nes files in dir_utf8 (empty = no folder chosen),
+// sorted by name - directory iteration order is unspecified.
+static void RefreshRomList(std::vector<fs::path>& rom_files, const std::string& dir_utf8) {
     rom_files.clear();
+    if (dir_utf8.empty()) return;
+
     std::error_code ec;
-    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) return;
-    for (auto& entry : fs::directory_iterator(dir, ec)) {
-        if (entry.is_regular_file() && entry.path().extension() == ".nes") {
-            rom_files.push_back(entry.path().string());
+    for (auto& entry : fs::directory_iterator(PathFromUtf8(dir_utf8), ec)) {
+        if (entry.is_regular_file(ec) && HasNesExtension(entry.path())) {
+            rom_files.push_back(entry.path());
         }
     }
+    std::sort(rom_files.begin(), rom_files.end());
 }
 
-// Bundles pointers to the main()-local state the async SDL dialog callbacks
-// need to touch. SDL_ShowOpenFileDialog/SDL_ShowOpenFolderDialog take a
-// plain C function pointer (no captures allowed), so this userdata struct
-// is how they reach back into main()'s state instead.
-struct DialogContext {
-    Bus* bus;
-    std::shared_ptr<Cartridge>* cart;
-    AppState* state;
-    AppConfig* config;
-    std::vector<std::string>* rom_files;
-    SDL_Window* window;
-    std::string* current_rom_path;
+// Hand-off point between SDL's file dialogs and the main loop.
+//
+// SDL may invoke dialog callbacks on a background thread (on Windows it
+// always does), so the callbacks must not touch the emulator, config, or UI
+// directly - doing so would race with the main loop. Instead they just record
+// the chosen path here, and the main loop collects it at the start of the next
+// frame and does the real work on the main thread.
+//
+// File-scope rather than a main() local so it is guaranteed to outlive any
+// dialog still open when the app quits.
+struct PendingDialogResults {
+    std::mutex mutex;
+    std::string rom_file;   // UTF-8 path; empty = nothing pending
+    std::string rom_folder; // UTF-8 path; empty = nothing pending
 };
+static PendingDialogResults g_pending_dialog;
 
-static void SDLCALL OnRomFileChosen(void* userdata, const char* const* filelist, int filter) {
-    (void)filter;
-    auto* ctx = (DialogContext*)userdata;
+static void SDLCALL OnRomFileChosen(void* /*userdata*/, const char* const* filelist, int /*filter*/) {
     if (!filelist || !filelist[0]) return; // cancelled, or an error SDL already logged
-
-    auto new_cart = std::make_shared<Cartridge>(filelist[0]);
-    if (new_cart->imageValid()) {
-        *ctx->cart = new_cart;
-        ctx->bus->insertCartridge(*ctx->cart);
-        ctx->bus->reset();
-        *ctx->state = AppState::RUNNING;
-        *ctx->current_rom_path = filelist[0];
-        UpdateWindowTitle(ctx->window, *ctx->current_rom_path);
-    }
+    std::lock_guard<std::mutex> lock(g_pending_dialog.mutex);
+    g_pending_dialog.rom_file = filelist[0];
 }
 
-static void SDLCALL OnRomFolderChosen(void* userdata, const char* const* filelist, int filter) {
-    (void)filter;
-    auto* ctx = (DialogContext*)userdata;
+static void SDLCALL OnRomFolderChosen(void* /*userdata*/, const char* const* filelist, int /*filter*/) {
     if (!filelist || !filelist[0]) return;
-
-    ctx->config->last_rom_dir = filelist[0];
-    ctx->config->Save(CONFIG_PATH);
-    RefreshRomList(*ctx->rom_files, ctx->config->last_rom_dir);
+    std::lock_guard<std::mutex> lock(g_pending_dialog.mutex);
+    g_pending_dialog.rom_folder = filelist[0];
 }
 
 int main(int argc, char* argv[]) {
@@ -324,21 +327,27 @@ int main(int argc, char* argv[]) {
             rom_arg = argv[i];
         }
     }
+    // The FPS test reports to the terminal; make sure there is one to write
+    // to (see ui/console.h - femu has no console of its own on Windows).
+    if (fps_test) AttachToParentConsole();
     if (fps_test && !rom_arg) {
         std::fprintf(stderr, "Usage: %s --fps-test [seconds] <rom.nes>\n", argv[0]);
         return 1;
     }
 
+    // Shown on every startup failure below; femu can't run without a window.
+    static constexpr const char* STARTUP_ERROR_TITLE = "femu failed to start";
+
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
-        std::fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
+        ShowError(STARTUP_ERROR_TITLE, std::string("SDL_Init failed: ") + SDL_GetError());
         return 1;
     }
 
-    const std::string exe_dir = ExeDir();
-    CONFIG_PATH = exe_dir + "femu_config.txt";
-    const std::string imgui_ini_path = exe_dir + "imgui.ini";
-
-    AppConfig config = AppConfig::Load(CONFIG_PATH);
+    // femu's own files (config + ImGui window layout) - see ui/paths.h for how
+    // this folder is chosen.
+    const fs::path data_dir = FindDataDir();
+    const fs::path config_path = data_dir / CONFIG_FILENAME;
+    AppConfig config = AppConfig::Load(config_path);
 
     int init_w = 0, init_h = 0;
     WindowedSize(config, init_w, init_h);
@@ -348,14 +357,14 @@ int main(int argc, char* argv[]) {
     // window programmatically via FitWindowToDisplay/SDL_SetWindowSize.
     SDL_Window* window = SDL_CreateWindow("femu", init_w, init_h, 0);
     if (!window) {
-        std::fprintf(stderr, "SDL_CreateWindow failed: %s\n", SDL_GetError());
+        ShowError(STARTUP_ERROR_TITLE, std::string("SDL_CreateWindow failed: ") + SDL_GetError());
         SDL_Quit();
         return 1;
     }
 
     SDL_Renderer* renderer = SDL_CreateRenderer(window, nullptr);
     if (!renderer) {
-        std::fprintf(stderr, "SDL_CreateRenderer failed: %s\n", SDL_GetError());
+        ShowError(STARTUP_ERROR_TITLE, std::string("SDL_CreateRenderer failed: ") + SDL_GetError());
         SDL_DestroyWindow(window);
         SDL_Quit();
         return 1;
@@ -369,7 +378,7 @@ int main(int argc, char* argv[]) {
     SDL_Texture* texture = SDL_CreateTexture(
         renderer, SDL_PIXELFORMAT_RGB24, SDL_TEXTUREACCESS_STREAMING, NES_WIDTH, NES_HEIGHT);
     if (!texture) {
-        std::fprintf(stderr, "SDL_CreateTexture failed: %s\n", SDL_GetError());
+        ShowError(STARTUP_ERROR_TITLE, std::string("SDL_CreateTexture failed: ") + SDL_GetError());
         SDL_DestroyRenderer(renderer);
         SDL_DestroyWindow(window);
         SDL_Quit();
@@ -382,18 +391,17 @@ int main(int argc, char* argv[]) {
     if (!audio_stream && !config.audio_device.empty()) {
         // The saved device is gone or refused - don't fail startup over it,
         // just fall back to the system default.
-        std::fprintf(stderr, "Audio device \"%s\" unavailable, using default: %s\n",
-                     config.audio_device.c_str(), SDL_GetError());
+        SDL_Log("Audio device \"%s\" unavailable, using default: %s",
+                config.audio_device.c_str(), SDL_GetError());
         config.audio_device.clear();
         audio_stream = OpenAudioStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
     }
     if (!audio_stream) {
-        std::fprintf(stderr, "SDL_OpenAudioDeviceStream failed: %s\n", SDL_GetError());
-        SDL_DestroyTexture(texture);
-        SDL_DestroyRenderer(renderer);
-        SDL_DestroyWindow(window);
-        SDL_Quit();
-        return 1;
+        // No usable audio output at all (e.g. no sound device, or a remote
+        // desktop session without audio). Run silently rather than refusing
+        // to start: every SDL audio-stream call below treats a null stream as
+        // a harmless no-op, and picking a device in the Audio tab retries.
+        SDL_Log("No audio output available, running without sound: %s", SDL_GetError());
     }
     SDL_SetAudioStreamGain(audio_stream, config.master_volume);
 
@@ -401,8 +409,9 @@ int main(int argc, char* argv[]) {
     ImGui::CreateContext();
     // Default is the bare relative name "imgui.ini", which - like
     // femu_config.txt - would otherwise land wherever the CWD happens to be;
-    // anchor it next to the executable instead. Must stay alive for the whole
+    // keep it with femu's other files instead. Must stay alive for the whole
     // program: ImGui only stores this pointer and reads it again on shutdown.
+    const std::string imgui_ini_path = Utf8FromPath(data_dir / "imgui.ini");
     ImGui::GetIO().IniFilename = imgui_ini_path.c_str();
     ImGui::StyleColorsDark();
     ImGui_ImplSDL3_InitForSDLRenderer(window, renderer);
@@ -410,7 +419,7 @@ int main(int argc, char* argv[]) {
 
     Bus bus;
     std::shared_ptr<Cartridge> cart;
-    std::string current_rom_path; // path of the loaded ROM, drives the window title
+    fs::path current_rom_path; // path of the loaded ROM, drives the window title
     AppState state = AppState::MENU;
     bool is_fullscreen = false;
     double overlay_hint_timer = 0.0; // counts down from OVERLAY_HINT_SECONDS after a fresh boot
@@ -453,7 +462,8 @@ int main(int argc, char* argv[]) {
     auto reopen_audio = [&](SDL_AudioDeviceID device) {
         SDL_AudioStream* fresh = OpenAudioStream(device);
         if (!fresh) {
-            std::fprintf(stderr, "Failed to open audio device: %s\n", SDL_GetError());
+            SDL_Log("Failed to open audio device: %s", SDL_GetError());
+            set_status("Couldn't open that audio device");
             return;
         }
         SDL_DestroyAudioStream(audio_stream);
@@ -461,26 +471,50 @@ int main(int argc, char* argv[]) {
         SDL_SetAudioStreamGain(audio_stream, config.master_volume);
     };
 
-    // Optional: still support launching straight into a ROM via argv.
-    if (rom_arg) {
-        auto initial = std::make_shared<Cartridge>(rom_arg);
-        if (initial->imageValid()) {
-            cart = initial;
-            bus.insertCartridge(cart);
-            bus.reset();
-            state = AppState::RUNNING;
-            current_rom_path = rom_arg;
-            UpdateWindowTitle(window, current_rom_path);
-            overlay_hint_timer = OVERLAY_HINT_SECONDS;
-        } else {
-            std::fprintf(stderr, "Failed to load ROM from argv, opening menu instead: %s\n", rom_arg);
+    // The one place a ROM gets loaded, whatever the source: command line,
+    // Games list, file dialog, or drag-and-drop. On success the game starts
+    // immediately; on failure the user is told why and the current game (if
+    // any) keeps running untouched. Replacing `cart` destroys the previous
+    // Cartridge, whose destructor flushes its battery save to disk.
+    auto load_rom = [&](const fs::path& path) {
+        auto new_cart = std::make_shared<Cartridge>(path);
+        if (!new_cart->imageValid()) {
+            const std::string message =
+                Utf8FromPath(path.filename()) + "\n\n" + new_cart->loadError();
+            if (fps_test) {
+                // Unattended run: report on the terminal, never block on a dialog.
+                std::fprintf(stderr, "Couldn't load ROM: %s\n", message.c_str());
+            } else {
+                ShowError("Couldn't load ROM", message, window);
+            }
+            return;
         }
-    }
+        cart = new_cart;
+        bus.insertCartridge(cart);
+        bus.reset();
+        state = AppState::RUNNING;
+        current_rom_path = path;
+        UpdateWindowTitle(window, current_rom_path);
+        overlay_hint_timer = OVERLAY_HINT_SECONDS;
+    };
 
-    std::vector<std::string> rom_files;
+    std::vector<fs::path> rom_files;
     RefreshRomList(rom_files, config.last_rom_dir);
 
-    DialogContext dialog_ctx{ &bus, &cart, &state, &config, &rom_files, window, &current_rom_path };
+    // Point the Games tab at a new folder (from the folder dialog or a
+    // dropped directory) and remember it for next launch.
+    auto set_rom_folder = [&](const std::string& dir_utf8) {
+        config.last_rom_dir = dir_utf8;
+        config.Save(config_path);
+        RefreshRomList(rom_files, config.last_rom_dir);
+    };
+
+    // Launching with a path - `femu game.nes`, "Open with", or dropping a ROM
+    // onto femu.exe in Explorer - goes straight into that game. SDL_main
+    // provides argv as UTF-8 on every platform.
+    if (rom_arg) {
+        load_rom(PathFromUtf8(rom_arg));
+    }
 
     SDL_Scancode* currently_rebinding = nullptr; // points at whichever field is being captured, or null
     const char* button_names[8] = { "A", "B", "Select", "Start", "Up", "Down", "Left", "Right" };
@@ -497,7 +531,7 @@ int main(int argc, char* argv[]) {
     if (fps_test) {
         if (state == AppState::RUNNING) {
             std::printf("FPS test: timing %s for %.0f s (plus 1 s warm-up)...\n",
-                        current_rom_path.c_str(), fps_test->Duration());
+                        Utf8FromPath(current_rom_path).c_str(), fps_test->Duration());
             std::fflush(stdout);
         } else {
             std::fprintf(stderr, "FPS test: the ROM didn't load, so there's nothing to measure.\n");
@@ -512,16 +546,37 @@ int main(int argc, char* argv[]) {
         double emu_seconds = 0.0;
         uint32_t frame_dots = 0;
 
+        // Collect anything the file dialogs picked since last frame (see
+        // PendingDialogResults). Swap under the lock, act after releasing it.
+        std::string dialog_rom_file, dialog_rom_folder;
+        {
+            std::lock_guard<std::mutex> lock(g_pending_dialog.mutex);
+            dialog_rom_file.swap(g_pending_dialog.rom_file);
+            dialog_rom_folder.swap(g_pending_dialog.rom_folder);
+        }
+        if (!dialog_rom_folder.empty()) set_rom_folder(dialog_rom_folder);
+        if (!dialog_rom_file.empty())   load_rom(PathFromUtf8(dialog_rom_file));
+
         while (SDL_PollEvent(&event)) {
             ImGui_ImplSDL3_ProcessEvent(&event);
 
             if (event.type == SDL_EVENT_QUIT) {
                 running = false;
+            } else if (event.type == SDL_EVENT_DROP_FILE && event.drop.data) {
+                // Drag-and-drop onto the window: a ROM starts playing, a
+                // folder becomes the Games tab's ROM folder.
+                const fs::path dropped = PathFromUtf8(event.drop.data);
+                std::error_code ec;
+                if (fs::is_directory(dropped, ec)) {
+                    set_rom_folder(event.drop.data);
+                } else {
+                    load_rom(dropped);
+                }
             } else if (event.type == SDL_EVENT_KEY_DOWN) {
                 if (currently_rebinding) {
                     *currently_rebinding = event.key.scancode;
                     currently_rebinding = nullptr;
-                    config.Save(CONFIG_PATH);
+                    config.Save(config_path);
                 } else if (!event.key.repeat && event.key.scancode == config.hotkeys.fullscreen) {
                     is_fullscreen = !is_fullscreen;
                     SDL_SetWindowFullscreen(window, is_fullscreen);
@@ -570,7 +625,9 @@ int main(int argc, char* argv[]) {
 
         if (state == AppState::MENU) {
             ImGui::SetNextWindowSize(ImVec2(560, 460), ImGuiCond_FirstUseEver);
-            ImGui::Begin("femu");
+            // "###femu" pins the ImGui window ID, so the saved position in
+            // imgui.ini survives version bumps changing the visible title.
+            ImGui::Begin("femu " FEMU_VERSION "###femu");
 
             if (ImGui::BeginTabBar("MainTabs")) {
                 if (ImGui::BeginTabItem("Games")) {
@@ -582,18 +639,19 @@ int main(int argc, char* argv[]) {
 
                     if (ImGui::Button("Browse for ROM...")) {
                         static const SDL_DialogFileFilter filters[] = { { "NES ROMs", "nes" } };
-                        SDL_ShowOpenFileDialog(OnRomFileChosen, &dialog_ctx, window,
-                                                filters, 1, start_dir, false);
+                        SDL_ShowOpenFileDialog(OnRomFileChosen, nullptr, window,
+                                               filters, 1, start_dir, false);
                     }
                     ImGui::SameLine();
                     if (ImGui::Button("Choose ROMs Folder...")) {
-                        SDL_ShowOpenFolderDialog(OnRomFolderChosen, &dialog_ctx, window,
-                                                  start_dir, false);
+                        SDL_ShowOpenFolderDialog(OnRomFolderChosen, nullptr, window,
+                                                 start_dir, false);
                     }
 
                     if (config.last_rom_dir.empty()) {
                         ImGui::TextDisabled(
-                            "No ROM folder selected yet - use \"Choose ROMs Folder...\" above.");
+                            "No ROM folder selected yet - use \"Choose ROMs Folder...\" above,\n"
+                            "or drag a .nes file onto this window to play it.");
                     } else {
                         ImGui::Text("ROM folder: %s", config.last_rom_dir.c_str());
                         ImGui::SameLine();
@@ -607,18 +665,9 @@ int main(int argc, char* argv[]) {
                         ImGui::TextDisabled("No .nes files found in this folder.");
                     }
                     for (auto& path : rom_files) {
-                        std::string label = fs::path(path).filename().string();
+                        std::string label = Utf8FromPath(path.filename());
                         if (ImGui::Selectable(label.c_str())) {
-                            auto new_cart = std::make_shared<Cartridge>(path);
-                            if (new_cart->imageValid()) {
-                                cart = new_cart;
-                                bus.insertCartridge(cart);
-                                bus.reset();
-                                state = AppState::RUNNING;
-                                current_rom_path = path;
-                                UpdateWindowTitle(window, current_rom_path);
-                                overlay_hint_timer = OVERLAY_HINT_SECONDS;
-                            }
+                            load_rom(path);
                         }
                     }
                     ImGui::EndTabItem();
@@ -642,7 +691,7 @@ int main(int argc, char* argv[]) {
                             config.window_height = 0;
                             if (!is_fullscreen)
                                 FitWindowToDisplay(window, NES_WIDTH * s, NES_HEIGHT * s);
-                            config.Save(CONFIG_PATH);
+                            config.Save(config_path);
                         }
                         if (active) ImGui::PopStyleColor();
                         ImGui::SameLine();
@@ -676,7 +725,7 @@ int main(int argc, char* argv[]) {
                                 config.window_height = r.h;
                                 if (!is_fullscreen)
                                     FitWindowToDisplay(window, r.w, r.h);
-                                config.Save(CONFIG_PATH);
+                                config.Save(config_path);
                             }
                         }
                         ImGui::EndCombo();
@@ -692,7 +741,7 @@ int main(int argc, char* argv[]) {
                         SDL_SetAudioStreamGain(audio_stream, config.master_volume);
                     }
                     if (ImGui::IsItemDeactivatedAfterEdit()) {
-                        config.Save(CONFIG_PATH);
+                        config.Save(config_path);
                     }
 
                     ImGui::Text("Output level");
@@ -714,7 +763,7 @@ int main(int argc, char* argv[]) {
                             if (!config.audio_device.empty()) {
                                 config.audio_device.clear();
                                 reopen_audio(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK);
-                                config.Save(CONFIG_PATH);
+                                config.Save(config_path);
                             }
                         }
                         for (auto& d : audio_devices) {
@@ -722,7 +771,7 @@ int main(int argc, char* argv[]) {
                             if (ImGui::Selectable(d.name.c_str(), selected) && !selected) {
                                 config.audio_device = d.name;
                                 reopen_audio(d.id);
-                                config.Save(CONFIG_PATH);
+                                config.Save(config_path);
                             }
                         }
                         ImGui::EndCombo();
@@ -751,7 +800,7 @@ int main(int argc, char* argv[]) {
                         if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
                             *targets1[i] = SDL_SCANCODE_UNKNOWN;
                             if (currently_rebinding == targets1[i]) currently_rebinding = nullptr;
-                            config.Save(CONFIG_PATH);
+                            config.Save(config_path);
                         }
                         ImGui::PopID();
                     }
@@ -777,7 +826,7 @@ int main(int argc, char* argv[]) {
                             if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
                                 *targets2[i] = SDL_SCANCODE_UNKNOWN;
                                 if (currently_rebinding == targets2[i]) currently_rebinding = nullptr;
-                                config.Save(CONFIG_PATH);
+                                config.Save(config_path);
                             }
                             ImGui::PopID();
                         }
@@ -802,7 +851,7 @@ int main(int argc, char* argv[]) {
                         if (ImGui::IsItemHovered() && ImGui::IsMouseClicked(ImGuiMouseButton_Middle)) {
                             *target = SDL_SCANCODE_UNKNOWN;
                             if (currently_rebinding == target) currently_rebinding = nullptr;
-                            config.Save(CONFIG_PATH);
+                            config.Save(config_path);
                         }
                         ImGui::PopID();
                     };
@@ -818,8 +867,7 @@ int main(int argc, char* argv[]) {
                         ImGui::TextWrapped(
                             "Load a game to save or load its states");
                     } else {
-                        ImGui::Text("Game: %s",
-                                    fs::path(current_rom_path).stem().string().c_str());
+                        ImGui::Text("Game: %s", Utf8FromPath(current_rom_path.stem()).c_str());
                         if (ImGui::Button("Save State")) quick_save_state();
                         ImGui::SameLine();
                         ImGui::TextDisabled("(%s saves, %s loads)",
@@ -830,21 +878,21 @@ int main(int argc, char* argv[]) {
                         ImGui::TextUnformatted("Savestates for this game's folder:");
                         ImGui::Spacing();
 
-                        fs::path dir = fs::path(current_rom_path).parent_path();
+                        fs::path dir = current_rom_path.parent_path();
                         if (dir.empty()) dir = ".";
                         uint64_t current_hash = bus.RomHash();
                         std::error_code ec;
                         bool any = false;
                         for (auto& entry : fs::directory_iterator(dir, ec)) {
-                            if (!entry.is_regular_file() ||
+                            if (!entry.is_regular_file(ec) ||
                                 entry.path().extension() != ".state") continue;
                             any = true;
 
-                            std::string path = entry.path().string();
+                            const fs::path& path = entry.path();
                             savestate::Info info = savestate::Peek(path);
                             bool loadable = info.valid && info.rom_hash == current_hash;
 
-                            ImGui::PushID(path.c_str());
+                            ImGui::PushID(Utf8FromPath(path).c_str());
                             ImGui::BeginDisabled(!loadable);
                             if (ImGui::Button("Load")) {
                                 std::string err = savestate::Load(bus, path);
@@ -855,7 +903,7 @@ int main(int argc, char* argv[]) {
                             ImGui::EndDisabled();
                             ImGui::SameLine();
 
-                            std::string name = entry.path().filename().string();
+                            std::string name = Utf8FromPath(path.filename());
                             if (!info.valid) {
                                 ImGui::Text("%s  -  not a femu savestate", name.c_str());
                             } else if (!loadable) {
@@ -870,7 +918,7 @@ int main(int argc, char* argv[]) {
                             ImGui::PopID();
                         }
                         if (!any)
-                            ImGui::TextDisabled("No .state files in %s", dir.string().c_str());
+                            ImGui::TextDisabled("No .state files in %s", Utf8FromPath(dir).c_str());
                     }
                     ImGui::EndTabItem();
                 }
@@ -968,9 +1016,9 @@ int main(int argc, char* argv[]) {
     }
 
     if (fps_test && exit_code == 0)
-        exit_code = fps_test->Report(current_rom_path) ? 0 : 1;
+        exit_code = fps_test->Report(Utf8FromPath(current_rom_path)) ? 0 : 1;
 
-    config.Save(CONFIG_PATH);
+    config.Save(config_path);
 
     ImGui_ImplSDLRenderer3_Shutdown();
     ImGui_ImplSDL3_Shutdown();
